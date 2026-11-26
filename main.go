@@ -18,18 +18,20 @@ import (
 )
 
 const (
-	defaultCollectionName = "indexnowOutbox"
-	defaultEndpoint       = "https://api.indexnow.org/indexnow"
-	defaultFlushDelay     = 10 * time.Second
-	defaultBatchSize      = 10000
+	defaultCollectionName  = "indexnowOutbox"
+	defaultEndpoint        = "https://api.indexnow.org/indexnow"
+	defaultFlushDelay      = 10 * time.Second
+	defaultBatchSize       = 10000
+	defaultThrottlingDelay = 10 * time.Second
 )
 
 type IndexNowConfig struct {
-	CollectionName string
-	ApiKey         string
-	Endpoint       string
-	FlushDelay     time.Duration
-	BatchSize      int
+	CollectionName  string
+	ApiKey          string
+	Endpoint        string
+	FlushDelay      time.Duration
+	BatchSize       int
+	ThrottlingDelay time.Duration
 }
 
 type indexNow struct {
@@ -37,10 +39,11 @@ type indexNow struct {
 	config IndexNowConfig
 	logger *slog.Logger
 
-	httpClient *http.Client
-	mu         sync.Mutex // guards the flush timer
-	timer      *time.Timer
-	flushMu    sync.Mutex // serializes flush runs
+	httpClient    *http.Client
+	mu            sync.Mutex // guards the flush timer and the 429 gate
+	timer         *time.Timer
+	flushMu       sync.Mutex // serializes flush runs
+	nextAllowedAt time.Time  // 429 throttling gate
 }
 
 var instance indexNow
@@ -65,6 +68,9 @@ func InitWithConfig(app core.App, config IndexNowConfig) {
 	}
 	if config.FlushDelay == 0 {
 		config.FlushDelay = defaultFlushDelay
+	}
+	if config.ThrottlingDelay == 0 {
+		config.ThrottlingDelay = defaultThrottlingDelay
 	}
 
 	app.OnServe().BindFunc(func(se *core.ServeEvent) error {
@@ -215,6 +221,15 @@ func (in *indexNow) flush(app core.App) {
 			return
 		}
 
+		// 429 throttling gate: wait out the backoff before sending
+		in.mu.Lock()
+		nextAllowedAt := in.nextAllowedAt
+		in.mu.Unlock()
+		if wait := time.Until(nextAllowedAt); wait > 0 {
+			in.logger.Warn("IndexNow throttling gate active", "wait", wait.String())
+			time.Sleep(wait)
+		}
+
 		urls := make([]string, 0, len(records))
 		ids := make([]any, 0, len(records))
 		for _, record := range records {
@@ -223,6 +238,13 @@ func (in *indexNow) flush(app core.App) {
 		}
 
 		status := in.submitUrls(urls)
+
+		if status == http.StatusTooManyRequests {
+			// engage the throttling gate for subsequent batches
+			in.mu.Lock()
+			in.nextAllowedAt = time.Now().Add(in.config.ThrottlingDelay)
+			in.mu.Unlock()
+		}
 
 		_, err = app.DB().Update(
 			in.config.CollectionName,
