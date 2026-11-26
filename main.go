@@ -23,6 +23,10 @@ const (
 	defaultFlushDelay      = 10 * time.Second
 	defaultBatchSize       = 10000
 	defaultThrottlingDelay = 10 * time.Second
+	defaultMaxRetryAge     = 24 * time.Hour
+
+	retryCronJobId = "indexnowRetry"
+	retryCronExpr  = "* * * * *" // every minute
 )
 
 type IndexNowConfig struct {
@@ -32,6 +36,7 @@ type IndexNowConfig struct {
 	FlushDelay      time.Duration
 	BatchSize       int
 	ThrottlingDelay time.Duration
+	MaxRetryAge     time.Duration
 }
 
 type indexNow struct {
@@ -72,6 +77,9 @@ func InitWithConfig(app core.App, config IndexNowConfig) {
 	if config.ThrottlingDelay == 0 {
 		config.ThrottlingDelay = defaultThrottlingDelay
 	}
+	if config.MaxRetryAge == 0 {
+		config.MaxRetryAge = defaultMaxRetryAge
+	}
 
 	app.OnServe().BindFunc(func(se *core.ServeEvent) error {
 		createOutboxTable(se.App, config.CollectionName)
@@ -86,6 +94,11 @@ func InitWithConfig(app core.App, config IndexNowConfig) {
 	}
 
 	app.OnRecordAfterCreateSuccess(config.CollectionName).BindFunc(instance.onOutboxCreate)
+
+	// periodic retry of temporarily failed records
+	app.Cron().MustAdd(retryCronJobId, retryCronExpr, func() {
+		instance.retryFailed(instance.app)
+	})
 
 	instance.logger.Info("Installed indexnow outbox", "collection", config.CollectionName)
 }
@@ -221,55 +234,96 @@ func (in *indexNow) flush(app core.App) {
 			return
 		}
 
-		// 429 throttling gate: wait out the backoff before sending
-		in.mu.Lock()
-		nextAllowedAt := in.nextAllowedAt
-		in.mu.Unlock()
-		if wait := time.Until(nextAllowedAt); wait > 0 {
-			in.logger.Warn("IndexNow throttling gate active", "wait", wait.String())
-			time.Sleep(wait)
-		}
-
-		urls := make([]string, 0, len(records))
-		ids := make([]any, 0, len(records))
-		for _, record := range records {
-			urls = append(urls, record.GetString("url"))
-			ids = append(ids, record.Id)
-		}
-
-		status := in.submitUrls(urls)
-
-		if status == http.StatusTooManyRequests {
-			// engage the throttling gate for subsequent batches
-			in.mu.Lock()
-			in.nextAllowedAt = time.Now().Add(in.config.ThrottlingDelay)
-			in.mu.Unlock()
-		}
-
-		_, err = app.DB().Update(
-			in.config.CollectionName,
-			dbx.Params{"status": int(status), "updated": types.NowDateTime()},
-			dbx.In("id", ids...),
-		).Execute()
-		if err != nil {
-			in.logger.Error("Failed to update indexnow outbox statuses",
-				"error", err,
-			)
+		if err := in.sendChunk(app, records); err != nil {
+			// records stay pending, they will be picked up by the retry job
 			return
 		}
-
-		if status >= 200 && status < 300 {
-			in.logger.Info("IndexNow batch sent",
-				"urls", len(urls),
-				"http_status", int(status),
-			)
-		} else {
-			in.logger.Warn("IndexNow batch failed",
-				"urls", len(urls),
-				"http_status", int(status),
-			)
-		}
 	}
+}
+
+// sendChunk submits a single batch of outbox records to IndexNow
+// and stores the response code in their status field.
+func (in *indexNow) sendChunk(app core.App, records []*core.Record) error {
+	// 429 throttling gate: wait out the backoff before sending
+	in.mu.Lock()
+	nextAllowedAt := in.nextAllowedAt
+	in.mu.Unlock()
+	if wait := time.Until(nextAllowedAt); wait > 0 {
+		in.logger.Warn("IndexNow throttling gate active", "wait", wait.String())
+		time.Sleep(wait)
+	}
+
+	urls := make([]string, 0, len(records))
+	ids := make([]any, 0, len(records))
+	for _, record := range records {
+		urls = append(urls, record.GetString("url"))
+		ids = append(ids, record.Id)
+	}
+
+	status := in.submitUrls(urls)
+
+	if status == http.StatusTooManyRequests {
+		// engage the throttling gate for subsequent batches
+		in.mu.Lock()
+		in.nextAllowedAt = time.Now().Add(in.config.ThrottlingDelay)
+		in.mu.Unlock()
+	}
+
+	_, err := app.DB().Update(
+		in.config.CollectionName,
+		dbx.Params{"status": int(status), "updated": types.NowDateTime()},
+		dbx.In("id", ids...),
+	).Execute()
+	if err != nil {
+		in.logger.Error("Failed to update indexnow outbox statuses",
+			"error", err,
+		)
+		return err
+	}
+
+	if status >= 200 && status < 300 {
+		in.logger.Info("IndexNow batch sent",
+			"urls", len(urls),
+			"http_status", int(status),
+		)
+	} else {
+		in.logger.Warn("IndexNow batch failed",
+			"urls", len(urls),
+			"http_status", int(status),
+		)
+	}
+	return nil
+}
+
+// retryFailed re-sends temporarily failed outbox records (network errors,
+// 429, 5xx) that are still within the retry window. It runs periodically
+// via the app cron job. Permanent client errors (400, 403, 422) and
+// successful sends are never retried.
+func (in *indexNow) retryFailed(app core.App) {
+	in.flushMu.Lock()
+	defer in.flushMu.Unlock()
+
+	cutoff := types.NowDateTime().Add(-in.config.MaxRetryAge)
+	records, err := app.FindRecordsByFilter(
+		in.config.CollectionName,
+		"(status < 0 || status = 429 || status >= 500) && created > {:cutoff}",
+		"created",
+		in.config.BatchSize,
+		0,
+		dbx.Params{"cutoff": cutoff},
+	)
+	if err != nil {
+		in.logger.Error("Failed to load indexnow retry candidates",
+			"error", err,
+		)
+		return
+	}
+	if len(records) == 0 {
+		return
+	}
+
+	in.logger.Info("IndexNow retry run", "records", len(records))
+	_ = in.sendChunk(app, records)
 }
 
 // submitUrls submits the urls to the IndexNow endpoint and
