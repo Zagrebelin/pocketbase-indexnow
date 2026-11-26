@@ -161,6 +161,28 @@ func (in *indexNow) retryFailed(app core.App) {
 	_ = in.sendChunk(app, records)
 }
 
+// cleanup removes outbox records older than MaxRecordAge.
+// It runs periodically via the app cron job.
+func (in *indexNow) cleanup(app core.App) {
+	cutoff := types.NowDateTime().Add(-in.config.MaxRecordAge)
+
+	res, err := app.DB().Delete(
+		in.config.CollectionName,
+		dbx.NewExp("created < {:cutoff}", dbx.Params{"cutoff": cutoff}),
+	).Execute()
+	if err != nil {
+		in.logger.Error("Failed to cleanup indexnow outbox records",
+			"error", err,
+		)
+		return
+	}
+
+	deleted, _ := res.RowsAffected()
+	if deleted > 0 {
+		in.logger.Info("IndexNow outbox cleanup", "deleted", deleted)
+	}
+}
+
 // submitUrls submits the urls to the IndexNow endpoint and
 // returns the HTTP response code, or OutboxStatusError on transport errors.
 func (in *indexNow) submitUrls(urls []string) OutboxStatus {

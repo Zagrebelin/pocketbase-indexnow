@@ -18,9 +18,12 @@ const (
 	defaultBatchSize       = 10000
 	defaultThrottlingDelay = 10 * time.Second
 	defaultMaxRetryAge     = 24 * time.Hour
+	defaultMaxRecordAge    = 7 * 24 * time.Hour
 
-	retryCronJobId = "indexnowRetry"
-	retryCronExpr  = "* * * * *" // every minute
+	retryCronJobId   = "indexnowRetry"
+	retryCronExpr    = "* * * * *" // every minute
+	cleanupCronJobId = "indexnowCleanup"
+	cleanupCronExpr  = "0 * * * *" // hourly
 )
 
 type IndexNowConfig struct {
@@ -31,6 +34,7 @@ type IndexNowConfig struct {
 	BatchSize       int
 	ThrottlingDelay time.Duration
 	MaxRetryAge     time.Duration
+	MaxRecordAge    time.Duration
 }
 
 var instance indexNow
@@ -62,6 +66,9 @@ func InitWithConfig(app core.App, config IndexNowConfig) {
 	if config.MaxRetryAge == 0 {
 		config.MaxRetryAge = defaultMaxRetryAge
 	}
+	if config.MaxRecordAge == 0 {
+		config.MaxRecordAge = defaultMaxRecordAge
+	}
 
 	app.OnServe().BindFunc(func(se *core.ServeEvent) error {
 		createOutboxTable(se.App, config.CollectionName)
@@ -80,6 +87,11 @@ func InitWithConfig(app core.App, config IndexNowConfig) {
 	// periodic retry of temporarily failed records
 	app.Cron().MustAdd(retryCronJobId, retryCronExpr, func() {
 		instance.retryFailed(instance.app)
+	})
+
+	// periodic cleanup of old outbox records
+	app.Cron().MustAdd(cleanupCronJobId, cleanupCronExpr, func() {
+		instance.cleanup(instance.app)
 	})
 
 	instance.logger.Info("Installed indexnow outbox", "collection", config.CollectionName)
