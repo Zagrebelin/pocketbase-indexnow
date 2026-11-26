@@ -1,4 +1,4 @@
-module pocketbase-indexnow
+module github.com/Zagrebelin/pocketbase-indexnow
 
 go 1.27.0
 
