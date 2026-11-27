@@ -15,6 +15,15 @@ import (
 	"github.com/pocketbase/pocketbase/tools/types"
 )
 
+type (
+	OutboxStatus int
+)
+
+const (
+	OutboxStatusPending OutboxStatus = 0
+	OutboxStatusError   OutboxStatus = -1
+)
+
 type indexNow struct {
 	app    core.App
 	config IndexNowConfig
