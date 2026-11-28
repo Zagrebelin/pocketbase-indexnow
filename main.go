@@ -71,7 +71,13 @@ func InitWithConfig(app core.App, config IndexNowConfig) {
 	}
 
 	app.OnServe().BindFunc(func(se *core.ServeEvent) error {
-		createOutboxTable(se.App, config.CollectionName)
+		if !createOutboxTable(se.App, config.CollectionName) {
+			return se.Next()
+		}
+		// flush any pending records left over from a previous run, so
+		// URLs that were queued before a restart are not lost permanently.
+		// Runs in a goroutine so it does not block server startup.
+		go instance.flush(se.App)
 		return se.Next()
 	})
 

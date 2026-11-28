@@ -3,9 +3,11 @@ package indexnow
 import (
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/pocketbase/pocketbase/core"
 	"github.com/pocketbase/pocketbase/tools/types"
 )
 
@@ -49,6 +51,45 @@ func TestFlushBatches(t *testing.T) {
 	}
 	if pending := findOutboxRecords(t, app, "status = 0"); len(pending) != 0 {
 		t.Fatalf("expected no pending records left, got %d", len(pending))
+	}
+}
+
+func TestFlushGroupsByHost(t *testing.T) {
+	app := newTestApp(t)
+	rs := newRecordingServer(t, http.StatusOK)
+	in := newTestIndexNow(t, app, rs.server.URL, IndexNowConfig{})
+
+	// three hosts in a single chunk must go out as separate requests,
+	// each with its own host field
+	mustCreateOutboxRecord(t, app, "https://a.example.com/1", OutboxStatusPending)
+	mustCreateOutboxRecord(t, app, "https://a.example.com/2", OutboxStatusPending)
+	mustCreateOutboxRecord(t, app, "https://b.example.org/3", OutboxStatusPending)
+	mustCreateOutboxRecord(t, app, "https://c.example.net/4", OutboxStatusPending)
+
+	in.flush(app)
+
+	if hits := rs.hits(); hits != 3 {
+		t.Fatalf("expected 3 requests, got %d", hits)
+	}
+
+	hosts := map[string]bool{}
+	for _, body := range rs.allBodies() {
+		hosts[body["host"].(string)] = true
+		urlList := body["urlList"].([]any)
+		for _, u := range urlList {
+			if !strings.HasPrefix(u.(string), body["host"].(string)) {
+				t.Fatalf("url %v does not belong to host %v", u, body["host"])
+			}
+		}
+	}
+	if len(hosts) != 3 {
+		t.Fatalf("expected 3 distinct hosts, got %d: %v", len(hosts), hosts)
+	}
+
+	for _, record := range findOutboxRecords(t, app, "") {
+		if status := record.GetInt("status"); status != http.StatusOK {
+			t.Fatalf("record %s: status = %d, want %d", record.Id, status, http.StatusOK)
+		}
 	}
 }
 
@@ -187,6 +228,58 @@ func TestRetryFailedWithoutCandidates(t *testing.T) {
 	if hits := rs.hits(); hits != 0 {
 		t.Fatalf("expected no requests, got %d", hits)
 	}
+}
+
+func TestOnServeFlushesLeftoverPending(t *testing.T) {
+	app := newTestApp(t)
+	rs := newRecordingServer(t, http.StatusOK)
+	stopFlushTimer(t)
+
+	InitWithConfig(app, IndexNowConfig{
+		ApiKey:     "secret",
+		Endpoint:   rs.server.URL,
+		FlushDelay: time.Hour, // never fires within the test
+	})
+
+	if ok := createOutboxTable(app, defaultCollectionName); !ok {
+		t.Fatal("failed to create the outbox collection")
+	}
+
+	pending := mustCreateOutboxRecord(t, app, "https://example.com/leftover", OutboxStatusPending)
+	mustCreateOutboxRecord(t, app, "https://example.com/sent", OutboxStatus(http.StatusOK))
+
+	// the ServeEvent carries the Router, so trigger with a router
+	if err := app.OnServe().Trigger(&core.ServeEvent{App: app, Router: nil}); err != nil {
+		t.Fatalf("failed to trigger OnServe: %v", err)
+	}
+
+	waitFor(t, time.Second, func() bool { return rs.hits() == 1 })
+
+	byID := map[string]*core.Record{}
+	for _, record := range findOutboxRecords(t, app, "") {
+		byID[record.Id] = record
+	}
+	if got := byID[pending.Id].GetInt("status"); got != http.StatusOK {
+		t.Fatalf("leftover pending record status = %d, want %d", got, http.StatusOK)
+	}
+
+	urlList, ok := rs.body()["urlList"].([]any)
+	if !ok || len(urlList) != 1 || urlList[0] != "https://example.com/leftover" {
+		t.Fatalf("unexpected flush urlList: %v", rs.body()["urlList"])
+	}
+}
+
+// waitFor polls cond until it returns true or the timeout expires.
+func waitFor(t *testing.T, timeout time.Duration, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("condition not met within timeout")
 }
 
 func TestCleanup(t *testing.T) {

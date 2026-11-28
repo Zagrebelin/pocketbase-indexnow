@@ -140,6 +140,7 @@ type recordingServer struct {
 	mu              sync.Mutex
 	status          int
 	requests        int
+	bodies          []map[string]any
 	lastBody        map[string]any
 	lastContentType string
 }
@@ -156,6 +157,7 @@ func newRecordingServer(t *testing.T, status int) *recordingServer {
 
 		rs.mu.Lock()
 		rs.requests++
+		rs.bodies = append(rs.bodies, body)
 		rs.lastBody = body
 		rs.lastContentType = r.Header.Get("Content-Type")
 		rs.mu.Unlock()
@@ -183,6 +185,12 @@ func (rs *recordingServer) body() map[string]any {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
 	return rs.lastBody
+}
+
+func (rs *recordingServer) allBodies() []map[string]any {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	return append([]map[string]any{}, rs.bodies...)
 }
 
 func (rs *recordingServer) contentType() string {

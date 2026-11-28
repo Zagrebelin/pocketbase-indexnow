@@ -44,7 +44,7 @@ func main() {
 
 `Init` must be called **before** `app.Start()`. It:
 
-- registers an `OnServe` hook that creates the `indexnowOutbox` collection and the partial unique index if they do not exist yet;
+- registers an `OnServe` hook that creates the `indexnowOutbox` collection and the partial unique index if they do not exist yet, and flushes any pending records left over from a previous run (so URLs queued before a restart are not lost);
 - attaches a hook to record creation (the debounce timer);
 - registers the retry and cleanup cron jobs.
 
