@@ -88,6 +88,27 @@ func (in *indexNow) flush(app core.App) {
 // sendChunk submits a single batch of outbox records to IndexNow
 // and stores the response code in their status field.
 func (in *indexNow) sendChunk(app core.App, records []*core.Record) error {
+	// IndexNow only accepts URLs of a single host per request, so group the
+	// chunk by host and submit each group separately.
+	groups := groupByHost(records)
+
+	for _, recs := range groups {
+		err := in.sendSingleHostChunk(app, recs)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (in *indexNow) sendSingleHostChunk(app core.App, recs []*core.Record) error {
+	urls := make([]string, 0, len(recs))
+	ids := make([]any, 0, len(recs))
+	for _, record := range recs {
+		urls = append(urls, record.GetString("url"))
+		ids = append(ids, record.Id)
+	}
+
 	// 429 throttling gate: wait out the backoff before sending
 	in.mu.Lock()
 	nextAllowedAt := in.nextAllowedAt
@@ -95,13 +116,6 @@ func (in *indexNow) sendChunk(app core.App, records []*core.Record) error {
 	if wait := time.Until(nextAllowedAt); wait > 0 {
 		in.logger.Warn("IndexNow throttling gate active", "wait", wait.String())
 		time.Sleep(wait)
-	}
-
-	urls := make([]string, 0, len(records))
-	ids := make([]any, 0, len(records))
-	for _, record := range records {
-		urls = append(urls, record.GetString("url"))
-		ids = append(ids, record.Id)
 	}
 
 	status := in.submitUrls(urls)
@@ -137,6 +151,19 @@ func (in *indexNow) sendChunk(app core.App, records []*core.Record) error {
 		)
 	}
 	return nil
+}
+
+// groupByHost splits the records by their host, returning a
+// mapping of host -> records. This is needed because IndexNow accepts only
+// URLs of a single host per request.
+func groupByHost(records []*core.Record) map[string][]*core.Record {
+	groups := make(map[string][]*core.Record)
+	for _, record := range records {
+		url := record.GetString("url")
+		host := hostOf(url)
+		groups[host] = append(groups[host], record)
+	}
+	return groups
 }
 
 // retryFailed re-sends temporarily failed outbox records (network errors,

@@ -43,6 +43,51 @@ func TestHostOf(t *testing.T) {
 	}
 }
 
+func TestGroupByHost(t *testing.T) {
+	app := newTestApp(t)
+	newTestIndexNow(t, app, "", IndexNowConfig{})
+
+	recs := []*core.Record{}
+	urls := []string{
+		"https://a.example.com/1",
+		"https://b.example.org/2",
+		"https://a.example.com/3",
+		"https://c.example.net/4",
+	}
+	for _, u := range urls {
+		recs = append(recs, mustCreateOutboxRecord(t, app, u, OutboxStatusPending))
+	}
+
+	groups := groupByHost(recs)
+
+	byHost := map[string][]string{
+		"https://a.example.com": {"https://a.example.com/1", "https://a.example.com/3"},
+		"https://b.example.org": {"https://b.example.org/2"},
+		"https://c.example.net": {"https://c.example.net/4"},
+	}
+	if len(groups) != len(byHost) {
+		t.Fatalf("group count = %d, want %d: %v", len(groups), len(byHost), groups)
+	}
+	for host, want := range byHost {
+		gotRecords, ok := groups[host]
+		if !ok {
+			t.Fatalf("missing group for host %q: %v", host, groups)
+		}
+		if len(gotRecords) != len(want) {
+			t.Fatalf("group %q = %d records, want %d: %v", host, len(gotRecords), len(want), groups)
+		}
+		gotURLs := []string{}
+		for _, r := range gotRecords {
+			gotURLs = append(gotURLs, r.GetString("url"))
+		}
+		for i := range want {
+			if gotURLs[i] != want[i] {
+				t.Fatalf("group %q = %v, want %v", host, gotURLs, want)
+			}
+		}
+	}
+}
+
 func TestSubmitUrls(t *testing.T) {
 	rs := newRecordingServer(t, http.StatusOK)
 	in := newTestIndexNow(t, nil, rs.server.URL, IndexNowConfig{})
